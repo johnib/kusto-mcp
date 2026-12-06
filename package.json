@@ -83,7 +83,7 @@
     "typescript-eslint": "^8.56.1"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.12.0"
   },
   "overrides": {
     "azure-kusto-data": {
