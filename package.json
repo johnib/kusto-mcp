@@ -87,7 +87,11 @@
   },
   "overrides": {
     "azure-kusto-data": {
-      "uuid": "^11.1.1"
+      "uuid": "^11.1.1",
+      "@azure/identity": "$@azure/identity"
+    },
+    "shelljs": {
+      "cross-spawn": "^6.0.8"
     }
   },
   "lint-staged": {
