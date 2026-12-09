@@ -39,9 +39,18 @@ jest.mock('../../../src/auth/token-credentials.js', () => ({
 }));
 
 const probe = jest.fn(async () => undefined);
+// The TCP check of the metadata step (#442). Default: the host answers.
+let tcpCheck: (
+  signal: AbortSignal,
+) => Promise<boolean | undefined> = async () => true;
+const tcpCalls = jest.fn();
 jest.mock('../../../src/common/connection-hints.js', () => ({
   ...jest.requireActual('../../../src/common/connection-hints.js'),
   probeReachability: (...a: unknown[]) => probe(...(a as [])),
+  tcpConnectsWithin: (_u: string, ms: number, signal: AbortSignal) => {
+    tcpCalls(ms);
+    return tcpCheck(signal);
+  },
 }));
 
 import { KustoConnection } from '../../../src/operations/kusto/connection.js';
@@ -80,10 +89,16 @@ describe('cloud-metadata step under the connect deadline (#442)', () => {
     getToken.mockClear();
     probe.mockClear();
     cloudInfo = () => new Promise(() => {});
+    tcpCheck = async () => true;
+    tcpCalls.mockClear();
+    delete process.env.HTTPS_PROXY;
   });
-  afterEach(() => jest.useRealTimers());
+  afterEach(() => {
+    jest.useRealTimers();
+    delete process.env.HTTPS_PROXY;
+  });
 
-  test('a hung metadata GET fails at the connect deadline with a network hint', async () => {
+  test('a hung metadata GET to a host that answers TCP fails at the connect deadline with a network hint', async () => {
     const run = start(20000);
     await jest.advanceTimersByTimeAsync(19999);
     expect(run.settled()).toBeUndefined();
@@ -135,5 +150,85 @@ describe('cloud-metadata step under the connect deadline (#442)', () => {
     const attrs = initSpan().attributes;
     expect(attrs['kustomcp.connection.outcome']).toBe('success');
     expect(attrs['kustomcp.connection.metadata_ms']).toBe(8000);
+  });
+  // A blackholed address: no TCP handshake within the short limit.
+  const noAnswer = () =>
+    (tcpCheck = () =>
+      new Promise(resolve => setTimeout(() => resolve(false), 5000)));
+
+  test('an unreachable cluster fails after 5 s with unreachable, not after 20 s', async () => {
+    noAnswer();
+    const run = start(20000);
+    await jest.advanceTimersByTimeAsync(4999);
+    expect(run.settled()).toBeUndefined();
+    await jest.advanceTimersByTimeAsync(1);
+    await run.done;
+    const err = run.settled() as Error;
+    expect(err).toBeInstanceOf(Error);
+    expect(tcpCalls).toHaveBeenCalledWith(5000);
+
+    const attrs = initSpan().attributes;
+    expect(attrs['kustomcp.connection.failure_category']).toBe('unreachable');
+    expect(attrs['kustomcp.connection.outcome']).toBe('network_error');
+    expect(attrs['kustomcp.connection.failed_step']).toBe('metadata');
+    expect(attrs['kustomcp.connection.timed_out']).toBe(false);
+    expect(attrs['kustomcp.connection.duration_ms']).toBe(5000);
+    expect(attrs['kustomcp.error.type']).toBe('ClusterUnreachableError');
+    expect(getToken).not.toHaveBeenCalled();
+    expect(probe).not.toHaveBeenCalled();
+    for (const v of Object.values(attrs)) {
+      if (typeof v === 'string') expect(v).not.toContain('10.255.255.1');
+    }
+
+    expect(err.message).toMatch(/Failed step: reaching the cluster/);
+    expect(err.message).toMatch(/within 5s/);
+    for (const word of [/VPN/, /private endpoint/, /proxy/]) {
+      expect(err.message).toMatch(word);
+    }
+
+    // The abandoned metadata GET fails later: no unhandled rejection.
+    const unhandled = jest.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      cloudInfo = () => Promise.reject(new Error('late'));
+      await jest.advanceTimersByTimeAsync(30000);
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
+    expect(unhandled).not.toHaveBeenCalled();
+  });
+
+  test('a metadata answer before the TCP limit wins and stops the check', async () => {
+    let aborted = false;
+    tcpCheck = signal =>
+      new Promise(resolve => {
+        signal.addEventListener('abort', () => {
+          aborted = true;
+          resolve(undefined);
+        });
+      });
+    cloudInfo = async () => ({
+      KustoServiceResourceId: 'https://kusto.kusto.windows.net',
+      LoginMfaRequired: false,
+    });
+    const run = start(20000);
+    await jest.advanceTimersByTimeAsync(0);
+    await run.done;
+    expect(run.settled()).toBe('ok');
+    expect(aborted).toBe(true);
+  });
+
+  test('behind a proxy there is no TCP check, so the deadline applies', async () => {
+    process.env.HTTPS_PROXY = 'http://127.0.0.1:3128';
+    noAnswer();
+    const run = start(20000);
+    await jest.advanceTimersByTimeAsync(19999);
+    expect(run.settled()).toBeUndefined();
+    await jest.advanceTimersByTimeAsync(1);
+    await run.done;
+    expect(tcpCalls).not.toHaveBeenCalled();
+    expect(initSpan().attributes['kustomcp.connection.failure_category']).toBe(
+      'timeout',
+    );
   });
 });

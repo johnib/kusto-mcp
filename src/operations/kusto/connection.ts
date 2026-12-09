@@ -19,6 +19,7 @@ import {
   createTokenCredential,
 } from '../../auth/token-credentials.js';
 import {
+  ClusterUnreachableError,
   extractKustoErrorMessage,
   FailureCategory,
   KustoAuthenticationError,
@@ -39,10 +40,12 @@ import {
 } from '../../common/identity.js';
 import { markConnected } from '../../common/machine-id.js';
 import {
+  CLUSTER_CONNECT_TIMEOUT_MS,
   ConnectionFailureCategory,
   connectionFailureHint,
   ProbeResult,
   probeReachability,
+  tcpConnectsWithin,
 } from '../../common/connection-hints.js';
 import {
   SeverityNumber,
@@ -140,6 +143,7 @@ function classifyConnectionFailure(error: unknown): {
     cause?: { code?: string };
   };
   if (e?.name === 'KustoAuthenticationError') return { category: 'auth' };
+  if (e?.name === 'ClusterUnreachableError') return { category: 'unreachable' };
   if (e?.name === 'ThrottlingError')
     return { category: 'throttled', httpStatus: 429 };
   // HTTP status is the most reliable signal for server-side failures. axios may
@@ -400,7 +404,8 @@ function connectionOutcome(
     category === 'dns_resolution' ||
     category === 'connection_refused' ||
     category === 'tls' ||
-    category === 'network'
+    category === 'network' ||
+    category === 'unreachable'
   )
     return 'network_error';
   return 'error';
@@ -667,12 +672,42 @@ export class KustoConnection {
           deadlineTimer.unref?.();
         });
 
+        // The SDK's metadata GET has no timeout, so an unreachable cluster
+        // would hold the whole deadline (#442). A TCP connect to the same
+        // host fails it fast when no handshake answers. A slow response
+        // still gets the deadline. Behind a proxy a direct connect means
+        // nothing, so there the deadline alone applies.
+        const metadataScope = async (): Promise<string> => {
+          const metadata = kustoTokenScope(clusterUrl);
+          if (proxyConfigured) return metadata;
+          const stopCheck = new AbortController();
+          try {
+            return await Promise.race([
+              metadata,
+              tcpConnectsWithin(
+                clusterUrl,
+                CLUSTER_CONNECT_TIMEOUT_MS,
+                stopCheck.signal,
+              ).then(connected => {
+                if (connected === false) {
+                  throw new ClusterUnreachableError(
+                    `No TCP connection within ${CLUSTER_CONNECT_TIMEOUT_MS}ms`,
+                  );
+                }
+                return metadata;
+              }),
+            ]);
+          } finally {
+            stopCheck.abort();
+          }
+        };
+
         // The connect critical section, raced against the deadline.
         const connect = async (): Promise<Client> => {
           // Cloud metadata first: it gives the exact scope the SDK will ask
           // for, and is cached in the SDK, so its own lookup later is free.
           const metadataStart = Date.now();
-          const scope = await kustoTokenScope(clusterUrl);
+          const scope = await metadataScope();
           span.setAttribute(
             'kustomcp.connection.metadata_ms',
             Date.now() - metadataStart,

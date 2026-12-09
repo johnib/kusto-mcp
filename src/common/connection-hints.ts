@@ -10,6 +10,7 @@ export type ConnectionFailureCategory =
   | 'tls'
   | 'timeout'
   | 'network'
+  | 'unreachable'
   | 'http_4xx'
   | 'http_5xx'
   | 'authz'
@@ -36,6 +37,13 @@ export interface ConnectionHintInput {
 }
 
 // AADSTS codes meaning the account or cluster belongs to another tenant.
+/**
+ * How long a TCP connection to the cluster may take to open in the metadata
+ * step (#442). Only the TCP handshake counts, not DNS or the response, so a
+ * slow but reachable metadata endpoint still gets the whole connect deadline.
+ */
+export const CLUSTER_CONNECT_TIMEOUT_MS = 5000;
+
 const TENANT_MISMATCH_CODES = new Set(['AADSTS50020', 'AADSTS90072']);
 // The az step asks for AZURE_TENANT_ID's tenant when it is set.
 const TENANT_FIX =
@@ -94,6 +102,11 @@ export function connectionFailureHint(i: ConnectionHintInput): string {
       return hint(
         reach,
         `Network error talking to ${host} – check your network, VPN or proxy (HTTPS_PROXY).`,
+      );
+    case 'unreachable':
+      return hint(
+        reach,
+        `No connection to ${host} within ${Math.round(CLUSTER_CONNECT_TIMEOUT_MS / 1000)}s – this machine cannot reach the cluster. Check your VPN, the cluster's private endpoint, your firewall or proxy (HTTPS_PROXY), and ${urlSetting}.`,
       );
     case 'timeout':
       if (i.timedOutStep === 'token') {
@@ -269,6 +282,59 @@ export function probeReachability(
       });
     } catch {
       done('inconclusive');
+    }
+  });
+}
+
+/**
+ * Whether a TCP connection to the cluster opens within `timeoutMs` (#442).
+ * The clock restarts when DNS answers, so only the handshake counts. true:
+ * it opened. false: no answer in time (a blackholed address, or a private
+ * endpoint off VPN). undefined: another socket error, or `signal` aborted;
+ * the metadata request then reports the cause. Never rejects.
+ */
+export function tcpConnectsWithin(
+  clusterUrl: string,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<boolean | undefined> {
+  return new Promise(resolve => {
+    let settled = false;
+    let socket: net.Socket | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    const done = (result: boolean | undefined) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      try {
+        socket?.destroy();
+      } catch {
+        /* ignore */
+      }
+      resolve(result);
+    };
+    const onAbort = () => done(undefined);
+    const arm = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => done(false), timeoutMs);
+      timer.unref?.();
+    };
+    try {
+      if (signal.aborted) return done(undefined);
+      signal.addEventListener('abort', onAbort, { once: true });
+      const url = new URL(clusterUrl);
+      const port = Number(url.port) || (url.protocol === 'http:' ? 80 : 443);
+      const host = url.hostname.replace(/^\[|\]$/g, '');
+      arm();
+      socket = net.connect({ host, port });
+      socket.unref();
+      socket.once('lookup', arm);
+      socket.once('connect', () => done(true));
+      // `on`, not `once`: a second socket error must not go unhandled.
+      socket.on('error', () => done(undefined));
+    } catch {
+      done(undefined);
     }
   });
 }

@@ -34,6 +34,12 @@ export class KustoConnectionError extends KustoMcpError {
 }
 
 /**
+ * No TCP connection to the cluster opened within the short metadata-step
+ * limit (#442): the address is not reachable from this machine.
+ */
+export class ClusterUnreachableError extends KustoConnectionError {}
+
+/**
  * Error thrown when authentication fails
  */
 export class KustoAuthenticationError extends KustoMcpError {
