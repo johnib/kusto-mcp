@@ -13,8 +13,16 @@ import {
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 
 let cloudInfo: () => Promise<unknown> = () => new Promise(() => {});
+const metadataGets = jest.fn();
+let cached: unknown = undefined;
 jest.mock('azure-kusto-data', () => ({
-  CloudSettings: { getCloudInfoForCluster: () => cloudInfo() },
+  CloudSettings: {
+    getCloudInfoForCluster: () => {
+      metadataGets();
+      return cloudInfo();
+    },
+    getFromCache: () => cached,
+  },
   KustoConnectionStringBuilder: {
     withTokenCredential: (u: string) => `cs-${u}`,
   },
@@ -38,7 +46,9 @@ jest.mock('../../../src/auth/token-credentials.js', () => ({
   createTokenCredential: jest.fn(() => ({ getToken })),
 }));
 
-const probe = jest.fn(async () => undefined);
+const probe = jest.fn(
+  async (..._a: unknown[]): Promise<string | undefined> => undefined,
+);
 // The TCP check of the metadata step (#442). Default: the host answers.
 let tcpCheck: (
   signal: AbortSignal,
@@ -97,10 +107,13 @@ describe('cloud-metadata step under the connect deadline (#442)', () => {
     jest.useFakeTimers();
     exporter.reset();
     getToken.mockClear();
-    probe.mockClear();
+    probe.mockReset();
+    probe.mockImplementation(async () => undefined);
     cloudInfo = () => new Promise(() => {});
     tcpCheck = async () => true;
     tcpCalls.mockClear();
+    metadataGets.mockClear();
+    cached = undefined;
     clearProxyEnv();
   });
   afterEach(() => {
@@ -173,9 +186,6 @@ describe('cloud-metadata step under the connect deadline (#442)', () => {
 
   test('an unreachable cluster fails after 5 s with unreachable, not after 20 s', async () => {
     noAnswer();
-    // Keep a handle on the in-flight metadata GET, to fail it later.
-    let rejectMetadata: (e: Error) => void = () => {};
-    cloudInfo = () => new Promise((_, reject) => (rejectMetadata = reject));
     const run = start(20000);
     await jest.advanceTimersByTimeAsync(4999);
     expect(run.settled()).toBeUndefined();
@@ -204,23 +214,31 @@ describe('cloud-metadata step under the connect deadline (#442)', () => {
       expect(err.message).toMatch(word);
     }
 
-    // The abandoned metadata GET fails later: no unhandled rejection.
-    const unhandled = jest.fn();
-    process.on('unhandledRejection', unhandled);
-    try {
-      rejectMetadata(new Error('late'));
-      await jest.advanceTimersByTimeAsync(30000);
-      // unhandledRejection fires after a macrotask turn.
-      jest.useRealTimers();
-      await new Promise(r => setImmediate(r));
-    } finally {
-      process.off('unhandledRejection', unhandled);
-    }
-    expect(unhandled).not.toHaveBeenCalled();
+    // The SDK GET (no timeout, no cancel) never started, so nothing is
+    // left running after the failure.
+    expect(metadataGets).not.toHaveBeenCalled();
   });
 
-  test('a metadata answer before the TCP limit wins and stops the check', async () => {
+  test('the metadata GET starts only after the TCP handshake answers', async () => {
+    let answer: (v: boolean) => void = () => {};
+    tcpCheck = () => new Promise(resolve => (answer = resolve));
+    cloudInfo = async () => ({
+      KustoServiceResourceId: 'https://kusto.kusto.windows.net',
+      LoginMfaRequired: false,
+    });
+    const run = start(20000);
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(metadataGets).not.toHaveBeenCalled();
+    answer(true);
+    await jest.advanceTimersByTimeAsync(0);
+    await run.done;
+    expect(run.settled()).toBe('ok');
+    expect(metadataGets).toHaveBeenCalledTimes(1);
+  });
+
+  test('the connect deadline aborts a running check and starts no GET', async () => {
     let aborted = false;
+    // DNS still runs when the deadline (3 s) fires.
     tcpCheck = signal =>
       new Promise(resolve => {
         signal.addEventListener('abort', () => {
@@ -228,15 +246,24 @@ describe('cloud-metadata step under the connect deadline (#442)', () => {
           resolve(undefined);
         });
       });
-    cloudInfo = async () => ({
-      KustoServiceResourceId: 'https://kusto.kusto.windows.net',
-      LoginMfaRequired: false,
-    });
+    const run = start(3000);
+    await jest.advanceTimersByTimeAsync(3000);
+    await run.done;
+    expect(aborted).toBe(true);
+    expect(metadataGets).not.toHaveBeenCalled();
+    expect(initSpan().attributes['kustomcp.connection.failure_category']).toBe(
+      'timeout',
+    );
+  });
+
+  test('cached cloud metadata skips the check (no request is sent)', async () => {
+    cached = { KustoServiceResourceId: 'https://kusto.kusto.windows.net' };
+    cloudInfo = async () => cached;
     const run = start(20000);
     await jest.advanceTimersByTimeAsync(0);
     await run.done;
     expect(run.settled()).toBe('ok');
-    expect(aborted).toBe(true);
+    expect(tcpCalls).not.toHaveBeenCalled();
   });
 
   test('behind a proxy there is no TCP check, so the deadline applies', async () => {
@@ -276,5 +303,32 @@ describe('cloud-metadata step under the connect deadline (#442)', () => {
     expect(initSpan().attributes['kustomcp.connection.failure_category']).toBe(
       'unreachable',
     );
+  });
+
+  // An SDK metadata error has no code, so the post-failure probe names DNS.
+  const dnsProbe = () => {
+    tcpCheck = async () => undefined;
+    cloudInfo = () => Promise.reject(new Error('cloud info failed'));
+    probe.mockImplementation(async () => 'dns_resolution');
+  };
+
+  test('the post-failure probe hint follows NO_PROXY (direct route)', async () => {
+    process.env.HTTPS_PROXY = 'http://127.0.0.1:3128';
+    process.env.NO_PROXY = '10.255.255.1';
+    dnsProbe();
+    const run = start(20000);
+    await jest.advanceTimersByTimeAsync(0);
+    await run.done;
+    expect((run.settled() as Error).message).toMatch(/Can't resolve/);
+  });
+
+  test('the post-failure probe hint ignores a direct probe behind ALL_PROXY', async () => {
+    process.env.ALL_PROXY = 'http://127.0.0.1:3128';
+    dnsProbe();
+    const run = start(20000);
+    await jest.advanceTimersByTimeAsync(0);
+    await run.done;
+    expect(probe).toHaveBeenCalled();
+    expect((run.settled() as Error).message).not.toMatch(/Can't resolve/);
   });
 });

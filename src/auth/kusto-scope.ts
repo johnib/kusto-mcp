@@ -20,3 +20,15 @@ export async function kustoTokenScope(clusterUrl: string): Promise<string> {
   }
   return `${resourceUri}/.default`;
 }
+
+/**
+ * Whether the SDK already holds the cluster's cloud metadata, so
+ * kustoTokenScope sends no request. Never throws: on doubt, false.
+ */
+export function cloudInfoCached(clusterUrl: string): boolean {
+  try {
+    return CloudSettings.getFromCache?.(clusterUrl) !== undefined;
+  } catch {
+    return false;
+  }
+}

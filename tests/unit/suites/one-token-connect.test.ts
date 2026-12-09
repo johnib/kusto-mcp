@@ -118,6 +118,23 @@ describe('azure-kusto-data token scope (drift guard)', () => {
     expect(sdk).toContain('this.scopes = [resourceUri + "/.default"];');
   });
 
+  test('getFromCache reads the cache that getCloudInfoForCluster uses (#442)', () => {
+    // cloudInfoCached() skips the TCP check only when no GET will be sent.
+    const cloud = fs.readFileSync(
+      path.join(
+        __dirname,
+        '../../../node_modules/azure-kusto-data/dist-esm/src/cloudSettings.js',
+      ),
+      'utf8',
+    );
+    expect(cloud).toContain(
+      'this.getFromCache = (kustoUri) => this.cloudCache[this.getCacheKey(kustoUri)];',
+    );
+    expect(cloud).toMatch(
+      /const cacheKey = this\.getCacheKey\(kustoUri\);\s*if \(cacheKey in this\.cloudCache\) \{\s*return this\.cloudCache\[cacheKey\];/,
+    );
+  });
+
   test('a TokenCredential is called with no tenant', () => {
     expect(sdk).toMatch(
       /class TokenCredentialProvider extends AzureIdentityProvider \{\s*constructor\(kustoUri, tokenCredential, timeoutMs\) \{\s*super\(kustoUri, undefined, timeoutMs\);/,

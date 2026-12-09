@@ -7,7 +7,7 @@ import {
   ClientRequestProperties,
   KustoConnectionStringBuilder,
 } from 'azure-kusto-data';
-import { kustoTokenScope } from '../../auth/kusto-scope.js';
+import { cloudInfoCached, kustoTokenScope } from '../../auth/kusto-scope.js';
 import { OBSERVE, TokenObservation } from '../../auth/observe.js';
 import {
   AZ_DEADLINE_AT,
@@ -687,34 +687,32 @@ export class KustoConnection {
           deadlineTimer.unref?.();
         });
 
-        // The SDK's metadata GET has no timeout, so an unreachable cluster
-        // would hold the whole deadline (#442). A TCP connect to the same
-        // host fails it fast when no handshake answers. A slow response
-        // still gets the deadline. When the GET goes through a proxy, a
-        // direct connect means nothing, so there the deadline alone applies.
+        // The SDK's metadata GET has no timeout and no way to cancel it, so
+        // an unreachable cluster would hold the whole deadline (#442). Before
+        // the GET, one TCP connect to the same host fails fast when no
+        // handshake answers, and the GET never starts. After a handshake, a
+        // slow response still gets the deadline. The check is skipped when
+        // the metadata is cached (no request), and when the GET goes through
+        // a proxy (a direct connect means nothing there). The deadline
+        // aborts the check.
         const metadataScope = async (): Promise<string> => {
-          const metadata = kustoTokenScope(clusterUrl);
-          if (metadataUsesProxy(clusterUrl)) return metadata;
-          const stopCheck = new AbortController();
-          try {
-            return await Promise.race([
-              metadata,
-              tcpConnectsWithin(
-                clusterUrl,
-                CLUSTER_CONNECT_TIMEOUT_MS,
-                stopCheck.signal,
-              ).then(connected => {
-                if (connected === false) {
-                  throw new ClusterUnreachableError(
-                    `No TCP connection within ${CLUSTER_CONNECT_TIMEOUT_MS}ms`,
-                  );
-                }
-                return metadata;
-              }),
-            ]);
-          } finally {
-            stopCheck.abort();
+          if (!cloudInfoCached(clusterUrl) && !metadataUsesProxy(clusterUrl)) {
+            const connected = await tcpConnectsWithin(
+              clusterUrl,
+              CLUSTER_CONNECT_TIMEOUT_MS,
+              deadlineAbort.signal,
+            );
+            if (connected === false) {
+              throw new ClusterUnreachableError(
+                `No TCP connection within ${CLUSTER_CONNECT_TIMEOUT_MS}ms`,
+              );
+            }
+            // The deadline fired during the check: start no GET.
+            if (timedOut) {
+              throw new KustoConnectionError('Connection attempt abandoned');
+            }
           }
+          return kustoTokenScope(clusterUrl);
         };
 
         // The connect critical section, raced against the deadline.
@@ -1024,8 +1022,8 @@ export class KustoConnection {
         // so probe the host once to tell DNS / refused apart. Only within
         // what is left of the connect deadline, so initialize() stays bounded
         // by connectionTimeout. The result goes on the span either way; a
-        // direct probe means nothing behind a proxy, so there it doesn't
-        // change the hint (proxy_configured on the span tells them apart).
+        // direct probe means nothing when the GET went through a proxy (same
+        // per-URL rule as axios), so there it doesn't change the hint.
         let hintCategory = category;
         const probeBudget = Math.min(
           REACHABILITY_PROBE_TIMEOUT_MS,
@@ -1041,7 +1039,9 @@ export class KustoConnection {
           if (probeResult !== undefined) {
             span.setAttribute('kustomcp.connection.probe_result', probeResult);
           }
-          if (!proxyConfigured) hintCategory = probed ?? category;
+          if (!metadataUsesProxy(clusterUrl)) {
+            hintCategory = probed ?? category;
+          }
         }
         const hint = connectionFailureHint({
           category: hintCategory,
