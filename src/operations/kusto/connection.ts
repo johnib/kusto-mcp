@@ -59,6 +59,7 @@ import {
   queryDurationHistogram,
   recordSpanError,
 } from '../../common/telemetry.js';
+import { getProxyForUrl } from 'proxy-from-env';
 import { KustoConfig } from '../../types/config.js';
 import { KustoQueryResult } from '../../types/kusto-interfaces.js';
 
@@ -73,6 +74,20 @@ const CLIENT_TIMEOUT_GRACE_MS = 30000;
 const CANCEL_COMMAND_TIMEOUT_MS = 10000;
 /** Bound for the reachability probe run after an unclassified failure. */
 const REACHABILITY_PROBE_TIMEOUT_MS = 3000;
+
+/**
+ * Whether the SDK's metadata GET goes through a proxy. axios picks its proxy
+ * per URL with proxy-from-env (ALL_PROXY and NO_PROXY included), so this uses
+ * the same resolver. Never throws: when in doubt, it assumes a proxy.
+ */
+function metadataUsesProxy(clusterUrl: string): boolean {
+  try {
+    const url = new URL(clusterUrl);
+    return getProxyForUrl(`${url.protocol}//${url.host}/`) !== '';
+  } catch {
+    return true;
+  }
+}
 
 /**
  * Kusto's structured server-timeout error, as returned by a live cluster:
@@ -675,11 +690,11 @@ export class KustoConnection {
         // The SDK's metadata GET has no timeout, so an unreachable cluster
         // would hold the whole deadline (#442). A TCP connect to the same
         // host fails it fast when no handshake answers. A slow response
-        // still gets the deadline. Behind a proxy a direct connect means
-        // nothing, so there the deadline alone applies.
+        // still gets the deadline. When the GET goes through a proxy, a
+        // direct connect means nothing, so there the deadline alone applies.
         const metadataScope = async (): Promise<string> => {
           const metadata = kustoTokenScope(clusterUrl);
-          if (proxyConfigured) return metadata;
+          if (metadataUsesProxy(clusterUrl)) return metadata;
           const stopCheck = new AbortController();
           try {
             return await Promise.race([

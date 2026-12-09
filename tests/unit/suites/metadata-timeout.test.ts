@@ -81,6 +81,16 @@ function initSpan() {
     .find(s => s.name === 'mcp.connection.init')!;
 }
 
+// Every env var proxy-from-env reads, in both cases.
+const PROXY_VARS = ['HTTPS', 'HTTP', 'ALL', 'NO'].flatMap(p => [
+  `${p}_PROXY`,
+  `${p.toLowerCase()}_proxy`,
+]);
+const savedEnv = Object.fromEntries(PROXY_VARS.map(k => [k, process.env[k]]));
+function clearProxyEnv() {
+  for (const k of PROXY_VARS) delete process.env[k];
+}
+
 describe('cloud-metadata step under the connect deadline (#442)', () => {
   beforeAll(() => provider.register());
   beforeEach(() => {
@@ -91,11 +101,16 @@ describe('cloud-metadata step under the connect deadline (#442)', () => {
     cloudInfo = () => new Promise(() => {});
     tcpCheck = async () => true;
     tcpCalls.mockClear();
-    delete process.env.HTTPS_PROXY;
+    clearProxyEnv();
   });
   afterEach(() => {
     jest.useRealTimers();
-    delete process.env.HTTPS_PROXY;
+    clearProxyEnv();
+  });
+  afterAll(() => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v !== undefined) process.env[k] = v;
+    }
   });
 
   test('a hung metadata GET to a host that answers TCP fails at the connect deadline with a network hint', async () => {
@@ -158,6 +173,9 @@ describe('cloud-metadata step under the connect deadline (#442)', () => {
 
   test('an unreachable cluster fails after 5 s with unreachable, not after 20 s', async () => {
     noAnswer();
+    // Keep a handle on the in-flight metadata GET, to fail it later.
+    let rejectMetadata: (e: Error) => void = () => {};
+    cloudInfo = () => new Promise((_, reject) => (rejectMetadata = reject));
     const run = start(20000);
     await jest.advanceTimersByTimeAsync(4999);
     expect(run.settled()).toBeUndefined();
@@ -190,8 +208,11 @@ describe('cloud-metadata step under the connect deadline (#442)', () => {
     const unhandled = jest.fn();
     process.on('unhandledRejection', unhandled);
     try {
-      cloudInfo = () => Promise.reject(new Error('late'));
+      rejectMetadata(new Error('late'));
       await jest.advanceTimersByTimeAsync(30000);
+      // unhandledRejection fires after a macrotask turn.
+      jest.useRealTimers();
+      await new Promise(r => setImmediate(r));
     } finally {
       process.off('unhandledRejection', unhandled);
     }
@@ -229,6 +250,31 @@ describe('cloud-metadata step under the connect deadline (#442)', () => {
     expect(tcpCalls).not.toHaveBeenCalled();
     expect(initSpan().attributes['kustomcp.connection.failure_category']).toBe(
       'timeout',
+    );
+  });
+
+  test('ALL_PROXY alone also skips the TCP check', async () => {
+    process.env.ALL_PROXY = 'http://127.0.0.1:3128';
+    noAnswer();
+    const run = start(20000);
+    await jest.advanceTimersByTimeAsync(20000);
+    await run.done;
+    expect(tcpCalls).not.toHaveBeenCalled();
+    expect(initSpan().attributes['kustomcp.connection.failure_category']).toBe(
+      'timeout',
+    );
+  });
+
+  test('a proxy that NO_PROXY bypasses for the cluster keeps the TCP check', async () => {
+    process.env.HTTPS_PROXY = 'http://127.0.0.1:3128';
+    process.env.NO_PROXY = '10.255.255.1';
+    noAnswer();
+    const run = start(20000);
+    await jest.advanceTimersByTimeAsync(5000);
+    await run.done;
+    expect(tcpCalls).toHaveBeenCalledWith(5000);
+    expect(initSpan().attributes['kustomcp.connection.failure_category']).toBe(
+      'unreachable',
     );
   });
 });

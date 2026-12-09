@@ -288,7 +288,8 @@ export function probeReachability(
 
 /**
  * Whether a TCP connection to the cluster opens within `timeoutMs` (#442).
- * The clock restarts when DNS answers, so only the handshake counts. true:
+ * Only the TCP handshake counts: slow DNS stays under the connect deadline
+ * alone. true:
  * it opened. false: no answer in time (a blackholed address, or a private
  * endpoint off VPN). undefined: another socket error, or `signal` aborted;
  * the metadata request then reports the cause. Never rejects.
@@ -316,7 +317,7 @@ export function tcpConnectsWithin(
     };
     const onAbort = () => done(undefined);
     const arm = () => {
-      if (timer) clearTimeout(timer);
+      if (settled || timer) return;
       timer = setTimeout(() => done(false), timeoutMs);
       timer.unref?.();
     };
@@ -326,10 +327,12 @@ export function tcpConnectsWithin(
       const url = new URL(clusterUrl);
       const port = Number(url.port) || (url.protocol === 'http:' ? 80 : 443);
       const host = url.hostname.replace(/^\[|\]$/g, '');
-      arm();
       socket = net.connect({ host, port });
       socket.unref();
-      socket.once('lookup', arm);
+      // An IP literal has no DNS step, so its clock starts now. For a host
+      // name it starts when DNS answers.
+      if (net.isIP(host)) arm();
+      else socket.once('lookup', arm);
       socket.once('connect', () => done(true));
       // `on`, not `once`: a second socket error must not go unhandled.
       socket.on('error', () => done(undefined));

@@ -93,6 +93,32 @@ describe('tcpConnectsWithin (#442)', () => {
     }
   });
 
+  test('for a host name, slow DNS does not count against the limit', async () => {
+    jest.useFakeTimers();
+    const fake = Object.assign(new (require('node:events').EventEmitter)(), {
+      unref: () => fake,
+      destroy: jest.fn(),
+    });
+    const spy = jest.spyOn(net, 'connect').mockReturnValue(fake as never);
+    try {
+      let result: boolean | undefined | 'pending' = 'pending';
+      void tcpConnectsWithin('https://slow-dns.example', 5000, live()).then(
+        r => (result = r),
+      );
+      // DNS takes 8 s: the 5 s clock has not started yet.
+      await jest.advanceTimersByTimeAsync(8000);
+      expect(result).toBe('pending');
+      fake.emit('lookup', null, '10.255.255.1', 4, 'slow-dns.example');
+      await jest.advanceTimersByTimeAsync(4999);
+      expect(result).toBe('pending');
+      await jest.advanceTimersByTimeAsync(1);
+      expect(result).toBe(false);
+    } finally {
+      spy.mockRestore();
+      jest.useRealTimers();
+    }
+  });
+
   test('an abort stops the check (undefined) and closes the socket', async () => {
     const fake = Object.assign(new (require('node:events').EventEmitter)(), {
       unref: () => fake,
