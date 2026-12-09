@@ -1,3 +1,11 @@
+## [1.20.4](https://github.com/johnib/kusto-mcp/compare/v1.20.3...v1.20.4) (2026-12-09)
+
+
+### Bug Fixes
+
+* advertise optional tool arguments as optional in the tool schema ([#468](https://github.com/johnib/kusto-mcp/issues/468)) ([fb019bc](https://github.com/johnib/kusto-mcp/commit/fb019bcfe41a432568ad35b656a349caba347d97)), closes [#437](https://github.com/johnib/kusto-mcp/issues/437)
+* fail an unreachable cluster after 5 s in the metadata step ([#469](https://github.com/johnib/kusto-mcp/issues/469)) ([537ec6a](https://github.com/johnib/kusto-mcp/commit/537ec6ad5efc3c0d15eb12730f664207d62b276a)), closes [#442](https://github.com/johnib/kusto-mcp/issues/442)
+
 ## [1.20.3](https://github.com/johnib/kusto-mcp/compare/v1.20.2...v1.20.3) (2026-11-18)
 
 
