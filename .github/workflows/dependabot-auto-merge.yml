@@ -1,9 +1,12 @@
 name: Auto-merge Dependabot PRs
 
-# Uses pull_request_target to run in base repo context with full token access.
-# Safe because there is no checkout step — no untrusted PR code is executed.
+# Uses pull_request, not pull_request_target. Since 2026-12-02 GitHub blocks
+# pull_request_target by default in public repositories, and each run ended with
+# startup_failure (#466). Dependabot branches are in this repository, so a
+# pull_request run gets the write token that the permissions block below asks for.
+# There is no checkout step, so no PR code runs.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize]
     branches: [master, main]
 
