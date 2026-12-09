@@ -4,6 +4,8 @@ name: Auto-merge Dependabot PRs
 # pull_request_target by default in public repositories, and each run ended with
 # startup_failure (#466). Dependabot branches are in this repository, so a
 # pull_request run gets the write token that the permissions block below asks for.
+# Dependabot runs start with a read-only token, and the permissions key raises it:
+# https://docs.github.com/en/code-security/dependabot/troubleshooting-dependabot/troubleshooting-dependabot-on-github-actions
 # There is no checkout step, so no PR code runs.
 on:
   pull_request:
