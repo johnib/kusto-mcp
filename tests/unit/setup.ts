@@ -127,11 +127,14 @@ jest.mock('azure-kusto-data', () => {
 });
 
 // Keep unit tests off the network: the post-failure reachability probe
-// (#315) would otherwise open real sockets. connection-probe.test.ts tests the
-// real one via jest.requireActual.
+// (#315) and the metadata-step TCP check (#442) would otherwise open real
+// sockets. connection-probe.test.ts tests the real ones via
+// jest.requireActual. The TCP check resolves undefined: no decision, so the
+// metadata request alone settles the step.
 jest.mock('../../src/common/connection-hints.js', () => ({
   ...jest.requireActual('../../src/common/connection-hints.js'),
   probeReachability: jest.fn(async () => undefined),
+  tcpConnectsWithin: jest.fn(async () => undefined),
 }));
 
 // Mock @azure/identity before any imports

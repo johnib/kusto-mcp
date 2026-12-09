@@ -7,7 +7,7 @@ import {
   ClientRequestProperties,
   KustoConnectionStringBuilder,
 } from 'azure-kusto-data';
-import { kustoTokenScope } from '../../auth/kusto-scope.js';
+import { cloudInfoCached, kustoTokenScope } from '../../auth/kusto-scope.js';
 import { OBSERVE, TokenObservation } from '../../auth/observe.js';
 import {
   AZ_DEADLINE_AT,
@@ -19,6 +19,7 @@ import {
   createTokenCredential,
 } from '../../auth/token-credentials.js';
 import {
+  ClusterUnreachableError,
   extractKustoErrorMessage,
   FailureCategory,
   KustoAuthenticationError,
@@ -39,10 +40,12 @@ import {
 } from '../../common/identity.js';
 import { markConnected } from '../../common/machine-id.js';
 import {
+  CLUSTER_CONNECT_TIMEOUT_MS,
   ConnectionFailureCategory,
   connectionFailureHint,
   ProbeResult,
   probeReachability,
+  tcpConnectsWithin,
 } from '../../common/connection-hints.js';
 import {
   SeverityNumber,
@@ -56,6 +59,7 @@ import {
   queryDurationHistogram,
   recordSpanError,
 } from '../../common/telemetry.js';
+import { getProxyForUrl } from 'proxy-from-env';
 import { KustoConfig } from '../../types/config.js';
 import { KustoQueryResult } from '../../types/kusto-interfaces.js';
 
@@ -70,6 +74,20 @@ const CLIENT_TIMEOUT_GRACE_MS = 30000;
 const CANCEL_COMMAND_TIMEOUT_MS = 10000;
 /** Bound for the reachability probe run after an unclassified failure. */
 const REACHABILITY_PROBE_TIMEOUT_MS = 3000;
+
+/**
+ * Whether the SDK's metadata GET goes through a proxy. axios picks its proxy
+ * per URL with proxy-from-env (ALL_PROXY and NO_PROXY included), so this uses
+ * the same resolver. Never throws: when in doubt, it assumes a proxy.
+ */
+function metadataUsesProxy(clusterUrl: string): boolean {
+  try {
+    const url = new URL(clusterUrl);
+    return getProxyForUrl(`${url.protocol}//${url.host}/`) !== '';
+  } catch {
+    return true;
+  }
+}
 
 /**
  * Kusto's structured server-timeout error, as returned by a live cluster:
@@ -140,6 +158,7 @@ function classifyConnectionFailure(error: unknown): {
     cause?: { code?: string };
   };
   if (e?.name === 'KustoAuthenticationError') return { category: 'auth' };
+  if (e?.name === 'ClusterUnreachableError') return { category: 'unreachable' };
   if (e?.name === 'ThrottlingError')
     return { category: 'throttled', httpStatus: 429 };
   // HTTP status is the most reliable signal for server-side failures. axios may
@@ -400,7 +419,8 @@ function connectionOutcome(
     category === 'dns_resolution' ||
     category === 'connection_refused' ||
     category === 'tls' ||
-    category === 'network'
+    category === 'network' ||
+    category === 'unreachable'
   )
     return 'network_error';
   return 'error';
@@ -667,12 +687,40 @@ export class KustoConnection {
           deadlineTimer.unref?.();
         });
 
+        // The SDK's metadata GET has no timeout and no way to cancel it, so
+        // an unreachable cluster would hold the whole deadline (#442). Before
+        // the GET, one TCP connect to the same host fails fast when no
+        // handshake answers, and the GET never starts. After a handshake, a
+        // slow response still gets the deadline. The check is skipped when
+        // the metadata is cached (no request), and when the GET goes through
+        // a proxy (a direct connect means nothing there). The deadline
+        // aborts the check.
+        const metadataScope = async (): Promise<string> => {
+          if (!cloudInfoCached(clusterUrl) && !metadataUsesProxy(clusterUrl)) {
+            const connected = await tcpConnectsWithin(
+              clusterUrl,
+              CLUSTER_CONNECT_TIMEOUT_MS,
+              deadlineAbort.signal,
+            );
+            if (connected === false) {
+              throw new ClusterUnreachableError(
+                `No TCP connection within ${CLUSTER_CONNECT_TIMEOUT_MS}ms`,
+              );
+            }
+            // The deadline fired during the check: start no GET.
+            if (timedOut) {
+              throw new KustoConnectionError('Connection attempt abandoned');
+            }
+          }
+          return kustoTokenScope(clusterUrl);
+        };
+
         // The connect critical section, raced against the deadline.
         const connect = async (): Promise<Client> => {
           // Cloud metadata first: it gives the exact scope the SDK will ask
           // for, and is cached in the SDK, so its own lookup later is free.
           const metadataStart = Date.now();
-          const scope = await kustoTokenScope(clusterUrl);
+          const scope = await metadataScope();
           span.setAttribute(
             'kustomcp.connection.metadata_ms',
             Date.now() - metadataStart,
@@ -974,8 +1022,8 @@ export class KustoConnection {
         // so probe the host once to tell DNS / refused apart. Only within
         // what is left of the connect deadline, so initialize() stays bounded
         // by connectionTimeout. The result goes on the span either way; a
-        // direct probe means nothing behind a proxy, so there it doesn't
-        // change the hint (proxy_configured on the span tells them apart).
+        // direct probe means nothing when the GET went through a proxy (same
+        // per-URL rule as axios), so there it doesn't change the hint.
         let hintCategory = category;
         const probeBudget = Math.min(
           REACHABILITY_PROBE_TIMEOUT_MS,
@@ -991,7 +1039,9 @@ export class KustoConnection {
           if (probeResult !== undefined) {
             span.setAttribute('kustomcp.connection.probe_result', probeResult);
           }
-          if (!proxyConfigured) hintCategory = probed ?? category;
+          if (!metadataUsesProxy(clusterUrl)) {
+            hintCategory = probed ?? category;
+          }
         }
         const hint = connectionFailureHint({
           category: hintCategory,
