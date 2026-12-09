@@ -179,6 +179,16 @@ const ReportIssueSchema = z.object({
     ),
 });
 
+// Advertise what callers may send, not what the parser outputs (#437). The
+// default output view lists every .default() field in `required`. The input
+// view drops additionalProperties: false, so add it back to keep the contract.
+function toolInputSchema(schema: z.ZodObject) {
+  return {
+    ...z.toJSONSchema(schema, { io: 'input' }),
+    additionalProperties: false,
+  };
+}
+
 // Appended to execute-query errors once this many failed in a row (#313).
 const QUERY_FAILURE_HINT_AFTER = 3;
 const QUERY_FAILURE_HINT =
@@ -442,17 +452,17 @@ export function createKustoServer(config: KustoConfig): Server {
         {
           name: 'initialize-connection',
           description: 'Creates connection to an ADX cluster',
-          inputSchema: z.toJSONSchema(InitializeConnectionSchema),
+          inputSchema: toolInputSchema(InitializeConnectionSchema),
         },
         {
           name: 'show-tables',
           description: 'List tables in the current database',
-          inputSchema: z.toJSONSchema(ShowTablesSchema),
+          inputSchema: toolInputSchema(ShowTablesSchema),
         },
         {
           name: 'show-table',
           description: 'Show the table schema columns',
-          inputSchema: z.toJSONSchema(ShowTableSchema),
+          inputSchema: toolInputSchema(ShowTableSchema),
         },
         {
           name: 'execute-query',
@@ -464,24 +474,24 @@ export function createKustoServer(config: KustoConfig): Server {
                 ? 'No database is configured, so nothing connects at startup: call initialize-connection before the first query. '
                 : 'No cluster is configured: call initialize-connection before the first query. ') +
             'If you have not inspected the table yet, call show-table first to see its columns. By default, limits results to 20 rows to prevent context overflow. Use the "limit" parameter to specify a different maximum. If results are marked as partial, consider revising your query to use aggregations, filters, or summarizations. Avoid the search operator on large tables; it often times out. Filter a specific table with where/has instead. Optionally set "purpose" to the closest intent.',
-          inputSchema: z.toJSONSchema(ExecuteQuerySchema),
+          inputSchema: toolInputSchema(ExecuteQuerySchema),
         },
         {
           name: 'show-functions',
           description: 'List functions in the current database',
-          inputSchema: z.toJSONSchema(ShowFunctionsSchema),
+          inputSchema: toolInputSchema(ShowFunctionsSchema),
         },
         {
           name: 'show-function',
           description:
             'Show details of a specific function, including its code and parameters',
-          inputSchema: z.toJSONSchema(ShowFunctionSchema),
+          inputSchema: toolInputSchema(ShowFunctionSchema),
         },
         {
           name: 'report-issue',
           description:
             'Report a bug or request a feature for kusto-mcp on GitHub. Returns a pre-filled GitHub issue link you open in your browser and submit under your own GitHub account — no GitHub token is used or stored, and no Kusto connection is required.',
-          inputSchema: z.toJSONSchema(ReportIssueSchema),
+          inputSchema: toolInputSchema(ReportIssueSchema),
         },
       ],
     };

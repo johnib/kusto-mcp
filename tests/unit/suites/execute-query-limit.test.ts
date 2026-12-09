@@ -120,4 +120,50 @@ describe('execute-query limit validation (#292)', () => {
       await close();
     }
   });
+
+  // #437: zod 4 emits the output schema by default, where a field with a
+  // .default() is always set and so lands in `required`. Strict clients
+  // then must send `limit`, although it is optional.
+  test('the tool schema does not mark the optional limit as required', async () => {
+    const { client, close } = await connect();
+    try {
+      const { tools } = await client.listTools();
+      const schema = tools.find(t => t.name === 'execute-query')!
+        .inputSchema as { required?: string[] };
+      expect(schema.required).toContain('query');
+      expect(schema.required).not.toContain('limit');
+    } finally {
+      await close();
+    }
+  });
+
+  test('no tool marks a field that has a default as required', async () => {
+    const { client, close } = await connect();
+    try {
+      const { tools } = await client.listTools();
+      for (const tool of tools) {
+        const schema = tool.inputSchema as {
+          properties?: Record<string, Record<string, unknown>>;
+          required?: string[];
+          additionalProperties?: unknown;
+        };
+        // The input view omits this; the fix keeps the old contract.
+        expect({
+          tool: tool.name,
+          additionalProperties: schema.additionalProperties,
+        }).toEqual({ tool: tool.name, additionalProperties: false });
+        const withDefault = Object.entries(schema.properties ?? {})
+          .filter(([, p]) => 'default' in p)
+          .map(([name]) => name);
+        expect({
+          tool: tool.name,
+          required: (schema.required ?? []).filter(r =>
+            withDefault.includes(r),
+          ),
+        }).toEqual({ tool: tool.name, required: [] });
+      }
+    } finally {
+      await close();
+    }
+  });
 });
